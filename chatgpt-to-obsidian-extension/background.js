@@ -1,5 +1,6 @@
 const BRIDGE_URL = "http://127.0.0.1:8765/capture";
 const MAX_TEXT_LEN = 200_000; // characters — matches bridge-side limit
+const MAX_HTML_LEN  = 800_000; // raw HTML can be ~4× larger than plain text
 
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab.id) return;
@@ -15,7 +16,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: extractConversationData,
-      args: [MAX_TEXT_LEN],
+      args: [MAX_TEXT_LEN, MAX_HTML_LEN],
     });
 
     const payload = results?.[0]?.result;
@@ -60,10 +61,12 @@ async function setBadge(text, color) {
 /**
  * Injected into the ChatGPT page. Returns the latest prompt/reply and
  * conversation metadata, with field lengths capped at maxLen characters.
- * @param {number} maxLen
+ * @param {number} maxLen      plain-text character cap
+ * @param {number} maxHtmlLen  raw HTML character cap
  */
-function extractConversationData(maxLen) {
-  const truncate = (s) => (s.length > maxLen ? s.slice(0, maxLen) : s);
+function extractConversationData(maxLen, maxHtmlLen) {
+  const truncate     = (s) => (s.length > maxLen     ? s.slice(0, maxLen)     : s);
+  const truncateHtml = (s) => (s.length > maxHtmlLen ? s.slice(0, maxHtmlLen) : s);
 
   const userMessages = [
     ...document.querySelectorAll('[data-message-author-role="user"]'),
@@ -76,9 +79,12 @@ function extractConversationData(maxLen) {
     ? truncate(userMessages[userMessages.length - 1].innerText.trim())
     : "";
 
-  const latestAssistant = assistantMessages.length
-    ? truncate(assistantMessages[assistantMessages.length - 1].innerText.trim())
-    : "";
+  const lastAssistantEl = assistantMessages.length
+    ? assistantMessages[assistantMessages.length - 1]
+    : null;
+
+  const latestAssistant    = lastAssistantEl ? truncate(lastAssistantEl.innerText.trim()) : "";
+  const latestAssistantHtml = lastAssistantEl ? truncateHtml(lastAssistantEl.innerHTML)   : "";
 
   const activeConversationEl = document.querySelector(
     'a[data-sidebar-item="true"][data-active]'
@@ -105,6 +111,7 @@ function extractConversationData(maxLen) {
     conversation,
     prompt: latestUser,
     reply: latestAssistant,
+    reply_html: latestAssistantHtml,
     url: window.location.href,
     captured_at: new Date().toISOString(),
   };
