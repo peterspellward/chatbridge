@@ -5,6 +5,7 @@ import re
 import requests
 import hashlib
 from pathlib import PurePosixPath
+from markdownify import markdownify as _md_convert
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,7 +19,12 @@ app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # 1 MB request cap
 OBSIDIAN_API_BASE = os.environ["OBSIDIAN_API_BASE"]   # e.g. https://127.0.0.1:27123
 OBSIDIAN_API_KEY = os.environ["OBSIDIAN_API_KEY"]
 
-MAX_FIELD_LEN = 200_000  # characters per prompt/reply field
+MAX_FIELD_LEN      = 200_000   # characters per prompt/reply field (plain text / final markdown)
+MAX_HTML_FIELD_LEN = 800_000   # raw HTML is typically ~4× plain text
+
+def _html_to_md(html: str) -> str:
+    """Convert ChatGPT reply HTML to clean Markdown for Obsidian."""
+    return _md_convert(html, heading_style="ATX", strip=["script", "style"]).strip()
 
 def clean_name(name: str, fallback: str) -> str:
     if not name or not name.strip():
@@ -123,10 +129,20 @@ def capture():
 
     project = payload.get("project", "General")
     conversation = payload.get("conversation", "Untitled Conversation")
-    prompt = str(payload.get("prompt", ""))[:MAX_FIELD_LEN]
-    reply = str(payload.get("reply", ""))[:MAX_FIELD_LEN]
+    prompt     = str(payload.get("prompt", ""))[:MAX_FIELD_LEN]
+    reply      = str(payload.get("reply", ""))[:MAX_FIELD_LEN]
+    reply_html = str(payload.get("reply_html", ""))[:MAX_HTML_FIELD_LEN]
     url = str(payload.get("url", ""))[:2048]
     captured_at = payload.get("captured_at")
+
+    # Prefer HTML→Markdown for richer formatting; fall back to plain text.
+    if reply_html.strip():
+        try:
+            reply = _html_to_md(reply_html)[:MAX_FIELD_LEN]
+            log.info("html_to_md ok chars=%d", len(reply))
+        except Exception as exc:
+            log.warning("html_to_md failed, using plain text fallback: %s", exc)
+            # reply already holds the plain-text value extracted above
 
     if not captured_at or not reply.strip():
         return jsonify({"ok": False, "error": "captured_at and reply are required"}), 400
