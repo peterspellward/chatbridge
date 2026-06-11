@@ -16,8 +16,11 @@ log = logging.getLogger(__name__)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # 1 MB request cap
 
-OBSIDIAN_API_BASE = os.environ["OBSIDIAN_API_BASE"]   # e.g. https://127.0.0.1:27123
+OBSIDIAN_API_BASE = os.environ["OBSIDIAN_API_BASE"]   # e.g. https://127.0.0.1:27124
 OBSIDIAN_API_KEY = os.environ["OBSIDIAN_API_KEY"]
+# Optional vault-relative path to a sentinel note in the vault you expect writes to land in.
+# Create e.g. ChatGPT/.chatbridge-vault.md in that vault; /health warns if it is missing.
+OBSIDIAN_VAULT_MARKER = os.environ.get("OBSIDIAN_VAULT_MARKER", "").strip()
 
 MAX_FIELD_LEN      = 200_000   # characters per prompt/reply field (plain text / final markdown)
 MAX_HTML_FIELD_LEN = 800_000   # raw HTML is typically ~4× plain text
@@ -104,9 +107,11 @@ def auth_headers():
         "Authorization": f"Bearer {OBSIDIAN_API_KEY}",
     }
 
+_OBSIDIAN_TIMEOUT = 10
+
 def obsidian_get(path: str):
     url = f"{OBSIDIAN_API_BASE}/vault/{path}"
-    return requests.get(url, headers=auth_headers(), verify=False)
+    return requests.get(url, headers=auth_headers(), verify=False, timeout=_OBSIDIAN_TIMEOUT)
 
 def obsidian_put(path: str, content: str):
     url = f"{OBSIDIAN_API_BASE}/vault/{path}"
@@ -114,11 +119,69 @@ def obsidian_put(path: str, content: str):
         **auth_headers(),
         "Content-Type": "text/markdown"
     }
-    return requests.put(url, headers=headers, data=content.encode("utf-8"), verify=False)
+    return requests.put(url, headers=headers, data=content.encode("utf-8"), verify=False, timeout=_OBSIDIAN_TIMEOUT)
+
+def obsidian_ping():
+    return requests.get(OBSIDIAN_API_BASE + "/", headers=auth_headers(), verify=False, timeout=5)
+
+def obsidian_unreachable_error(exc: requests.RequestException) -> tuple[dict, int]:
+    log.error("obsidian unreachable at %s: %s", OBSIDIAN_API_BASE, exc)
+    return {
+        "ok": False,
+        "error": "Cannot reach Obsidian Local REST API",
+        "detail": str(exc),
+        "hint": (
+            "Is Obsidian open with the Local REST API plugin enabled? "
+            f"Check {OBSIDIAN_API_BASE} responds (curl -k with your API key). "
+            "If you recently closed a second vault window, restart Obsidian or "
+            "toggle the Local REST API plugin off and on."
+        ),
+    }, 503
+
+def log_write_result(action: str, note_path: str, resp: requests.Response):
+    log.info(
+        "%s note path=%r status=%s ok=%s",
+        action, note_path, resp.status_code, resp.ok,
+    )
+    if not resp.ok and resp.text:
+        log.error("obsidian response body: %s", resp.text[:500])
 
 @app.get("/health")
 def health():
-    return jsonify({"ok": True})
+    status = {"ok": True, "obsidian": None, "vault_marker": None}
+
+    try:
+        ping = obsidian_ping()
+        status["obsidian"] = {
+            "reachable": ping.ok,
+            "status_code": ping.status_code,
+        }
+        if not ping.ok:
+            status["ok"] = False
+    except requests.RequestException as exc:
+        status["ok"] = False
+        status["obsidian"] = {"reachable": False, "error": str(exc)}
+
+    if OBSIDIAN_VAULT_MARKER:
+        try:
+            marker = obsidian_get(OBSIDIAN_VAULT_MARKER)
+            found = marker.status_code == 200
+            status["vault_marker"] = {
+                "path": OBSIDIAN_VAULT_MARKER,
+                "found": found,
+            }
+            if not found:
+                status["ok"] = False
+                status["vault_marker"]["hint"] = (
+                    "Marker missing in the vault currently bound to the REST API. "
+                    "You may have the wrong Obsidian vault open, or multiple vaults "
+                    "competing for the same port."
+                )
+        except requests.RequestException as exc:
+            status["ok"] = False
+            status["vault_marker"] = {"path": OBSIDIAN_VAULT_MARKER, "error": str(exc)}
+
+    return jsonify(status), (200 if status["ok"] else 503)
 
 
 @app.post("/capture")
@@ -154,12 +217,20 @@ def capture():
     note_path = build_note_path(project, conversation)
     log.info("capture project=%r conversation=%r path=%r", project, conversation, note_path)
 
-    existing = obsidian_get(note_path)
+    try:
+        existing = obsidian_get(note_path)
+    except requests.RequestException as exc:
+        body, code = obsidian_unreachable_error(exc)
+        return jsonify(body), code
 
     if existing.status_code == 404:
         content = render_new_note(project, conversation, url, captured_at, prompt, reply)
-        write = obsidian_put(note_path, content)
-        log.info("created note path=%r ok=%s", note_path, write.ok)
+        try:
+            write = obsidian_put(note_path, content)
+        except requests.RequestException as exc:
+            body, code = obsidian_unreachable_error(exc)
+            return jsonify(body), code
+        log_write_result("created", note_path, write)
         return jsonify({"ok": write.ok, "action": "created", "path": note_path}), (200 if write.ok else 500)
 
     if not existing.ok:
@@ -175,8 +246,12 @@ def capture():
     content = update_updated_field(content, captured_at)
     content = content.rstrip() + render_capture_block(captured_at, prompt, reply)
 
-    write = obsidian_put(note_path, content)
-    log.info("appended to note path=%r ok=%s", note_path, write.ok)
+    try:
+        write = obsidian_put(note_path, content)
+    except requests.RequestException as exc:
+        body, code = obsidian_unreachable_error(exc)
+        return jsonify(body), code
+    log_write_result("appended", note_path, write)
     return jsonify({"ok": write.ok, "action": "appended", "path": note_path}), (200 if write.ok else 500)
 
 

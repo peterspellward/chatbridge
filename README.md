@@ -87,14 +87,16 @@ In Obsidian:
 6. Note the base URL and port, for example:
 
 ```text
-https://127.0.0.1:27123
+https://127.0.0.1:27124
 ```
+
+Use the **HTTPS** URL from the plugin settings. The insecure HTTP port (27123) is disabled by default in recent plugin versions.
 
 You can validate it with curl:
 
 ```bash
 curl -k \
-  -X PUT "https://127.0.0.1:27123/vault/ChatGPT/Test.md" \
+  -X PUT "https://127.0.0.1:27124/vault/ChatGPT/Test.md" \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: text/markdown" \
   --data "# Test\n\nHello from curl"
@@ -115,8 +117,10 @@ pip install -r requirements.txt
 Set environment variables (copy `.env.example` as a reference):
 
 ```bash
-export OBSIDIAN_API_BASE="https://127.0.0.1:27123"
+export OBSIDIAN_API_BASE="https://127.0.0.1:27124"
 export OBSIDIAN_API_KEY="YOUR_API_KEY"
+# Optional but recommended if you have more than one vault:
+export OBSIDIAN_VAULT_MARKER="ChatGPT/.chatbridge-vault.md"
 ```
 
 Start the bridge:
@@ -175,6 +179,22 @@ OpenClaw Use Cases, chat in project Engineering
 This worked against the current ChatGPT DOM at the time this project was created, but ChatGPT's HTML may change over time.
 
 ## Troubleshooting
+
+### Notes are created but I cannot see them in Obsidian
+
+The Local REST API writes to **whichever vault is currently bound to the API port**, not necessarily the vault window you are looking at.
+
+Common causes:
+
+- **Two vaults open at once** — both have the REST API plugin enabled and compete for port 27124. Captures land in the vault whose window most recently owned the port.
+- **Looking in the wrong vault** — search the filesystem for the note path logged by the bridge, e.g. `ChatGPT/Project/Conversation.md`.
+
+Checks:
+
+1. Close extra Obsidian windows so only your main vault is open.
+2. Run `curl http://127.0.0.1:8765/health` — if `OBSIDIAN_VAULT_MARKER` is set, it warns when the marker file is missing from the active vault.
+3. Create a sentinel file in your main vault: `ChatGPT/.chatbridge-vault.md`
+4. Search disk: `find ~/Obsidian-vault -name "Your Conversation Title.md"`
 
 ### The bridge cannot reach Obsidian
 
